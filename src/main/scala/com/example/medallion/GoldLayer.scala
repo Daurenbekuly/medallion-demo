@@ -36,7 +36,9 @@ object GoldLayer {
    */
   private def buildRevenueByCategory(spark: SparkSession): Unit = {
     val orders = spark.table(s"$Namespace.silver_orders")
-    val products = spark.table(s"$Namespace.silver_products")
+    val products = spark.table(s"$Namespace.silver_products_scd2")
+      .filter(col("is_current") === true)
+      .select("product_id", "category")
 
     val result = orders
       .join(products, Seq("product_id"), "inner")
@@ -62,7 +64,9 @@ object GoldLayer {
    */
   private def buildCustomerLTV(spark: SparkSession): Unit = {
     val orders = spark.table(s"$Namespace.silver_orders")
-    val customers = spark.table(s"$Namespace.silver_customers")
+    val customers = spark.table(s"$Namespace.silver_customers_scd2")
+      .filter(col("is_current") === true)
+      .select("customer_id", "name", "email", "country")
 
     val orderStats = orders
       .groupBy("customer_id")
@@ -75,7 +79,7 @@ object GoldLayer {
       )
 
     val result = orderStats
-      .join(customers.select("customer_id", "name", "email", "country"), Seq("customer_id"), "inner")
+      .join(customers, Seq("customer_id"), "inner")
       .withColumn("_computed_at", current_timestamp())
       .orderBy(col("total_spend").desc)
 
