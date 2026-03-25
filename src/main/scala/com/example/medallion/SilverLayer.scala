@@ -1,238 +1,260 @@
 package com.example.medallion
 
-import org.apache.spark.sql.SparkSession
+import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
 
 /**
- * Silver Layer — cleansed and enriched data.
+ * Silver Layer — Data Vault 2.0.
  *
- * Reads from Bronze tables and applies:
- *   - Type casting & date parsing
- *   - Null / invalid record filtering
- *   - Deduplication (orders by order_id keeping latest)
- *   - Referential integrity check (drop orphan orders)
- *   - Enrichment via joins (orders + customers + products)
+ * Reads cleansed Bronze data and models it as:
  *
- * Partitioning strategy (inherits time axis from Bronze):
- *   - silver_orders    → days(order_date)  — finer grain for targeted queries
- *   - silver_customers → months(created_at)
- *   - silver_products  → none (small dimension)
- *   - silver_*_scd2    → months(effective_from)
+ *   Hubs  (business keys, insert-only):
+ *     - hub_customer  (hk_customer, customer_id, load_ts, record_source)
+ *     - hub_product   (hk_product,  product_id,  load_ts, record_source)
+ *     - hub_order     (hk_order,    order_id,    load_ts, record_source)
+ *
+ *   Links (relationships, insert-only):
+ *     - link_order    (hk_link_order, hk_order, hk_customer, hk_product, load_ts, record_source)
+ *
+ *   Satellites (descriptive attributes, insert-only, hash-diff for change detection):
+ *     - sat_customer  (hk_customer, name, email, country, created_at, is_active, hash_diff, load_ts)
+ *     - sat_product   (hk_product,  name, category, unit_price, hash_diff, load_ts)
+ *     - sat_order     (hk_order,    order_date, quantity, total_price, status, hash_diff, load_ts)
+ *
+ *   Hash keys use SHA-256 of the natural business key.
+ *   Satellites only insert a new row when hash_diff changes (delta detection).
  */
 object SilverLayer {
 
   private val Namespace = "rest.medallion"
+  private val RecordSource = "bronze"
 
   def main(args: Array[String]): Unit = {
     val spark = SparkSessionFactory.create("Medallion-Silver")
 
-    cleanCustomers(spark)
-    cleanProducts(spark)
-    cleanOrders(spark)
+    val customers = cleanBronzeCustomers(spark)
+    val products  = cleanBronzeProducts(spark)
+    val orders    = cleanBronzeOrders(spark)
+
+    loadHubCustomer(spark, customers)
+    loadHubProduct(spark, products)
+    loadHubOrder(spark, orders)
+
+    loadLinkOrder(spark, orders)
+
+    loadSatCustomer(spark, customers)
+    loadSatProduct(spark, products)
+    loadSatOrder(spark, orders)
 
     spark.stop()
   }
 
-  private def cleanCustomers(spark: SparkSession): Unit = {
+  // ── Bronze cleansing (pre-vault) ─────────────────────────────────
 
-    val bronze = spark.table(s"$Namespace.bronze_customers")
-
-    val snapshot = bronze
+  private def cleanBronzeCustomers(spark: SparkSession): DataFrame = {
+    spark.table(s"$Namespace.bronze_customers")
       .filter(col("customer_id").isNotNull && col("name").isNotNull)
       .filter(col("email") =!= "" && col("email").isNotNull)
-      .withColumn("_loaded_at", current_timestamp())
       .dropDuplicates("customer_id")
+  }
 
-    // Keep the current snapshot table for fact joins.
-    snapshot.coalesce(1)
-      .writeTo(s"$Namespace.silver_customers")
-      .using("iceberg")
-      .partitionedBy(months(col("created_at")))
-      .createOrReplace()
+  private def cleanBronzeProducts(spark: SparkSession): DataFrame = {
+    spark.table(s"$Namespace.bronze_products")
+      .filter(col("product_id").isNotNull && col("unit_price") > 0)
+      .withColumn("unit_price", col("unit_price").cast(DecimalType(10, 2)))
+      .dropDuplicates("product_id")
+  }
 
-    // SCD Type 2 table keeps full customer history.
-    val scd2Table = s"$Namespace.silver_customers_scd2"
-    val exists = spark.catalog.tableExists(scd2Table)
-    val runTs = current_timestamp()
-    val maxDate = lit("9999-12-31").cast("date")
+  private def cleanBronzeOrders(spark: SparkSession): DataFrame = {
+    val windowSpec = Window.partitionBy("order_id").orderBy(col("order_date").desc)
 
-    val source = snapshot
+    spark.table(s"$Namespace.bronze_orders")
+      .filter(col("order_id").isNotNull && col("status") =!= "cancelled")
+      .withColumn("total_price", col("total_price").cast(DecimalType(10, 2)))
+      .withColumn("_row_num", row_number().over(windowSpec))
+      .filter(col("_row_num") === 1)
+      .drop("_row_num")
+  }
+
+  // ── Hubs ─────────────────────────────────────────────────────────
+
+  private def loadHubCustomer(spark: SparkSession, df: DataFrame): Unit = {
+    val hub = df
       .select(
+        sha2(col("customer_id").cast("string"), 256).alias("hk_customer"),
         col("customer_id"),
+        current_timestamp().alias("load_ts"),
+        lit(RecordSource).alias("record_source")
+      )
+      .dropDuplicates("hk_customer")
+
+    mergeHub(spark, hub, s"$Namespace.silver_hub_customer", "hk_customer")
+  }
+
+  private def loadHubProduct(spark: SparkSession, df: DataFrame): Unit = {
+    val hub = df
+      .select(
+        sha2(col("product_id").cast("string"), 256).alias("hk_product"),
+        col("product_id"),
+        current_timestamp().alias("load_ts"),
+        lit(RecordSource).alias("record_source")
+      )
+      .dropDuplicates("hk_product")
+
+    mergeHub(spark, hub, s"$Namespace.silver_hub_product", "hk_product")
+  }
+
+  private def loadHubOrder(spark: SparkSession, df: DataFrame): Unit = {
+    val hub = df
+      .select(
+        sha2(col("order_id").cast("string"), 256).alias("hk_order"),
+        col("order_id"),
+        current_timestamp().alias("load_ts"),
+        lit(RecordSource).alias("record_source")
+      )
+      .dropDuplicates("hk_order")
+
+    mergeHub(spark, hub, s"$Namespace.silver_hub_order", "hk_order")
+  }
+
+  /** Insert-only merge for hubs: only add business keys not yet present. */
+  private def mergeHub(spark: SparkSession, incoming: DataFrame, table: String, hkCol: String): Unit = {
+    if (!spark.catalog.tableExists(table)) {
+      incoming.coalesce(1)
+        .writeTo(table)
+        .using("iceberg")
+        .createOrReplace()
+    } else {
+      val existing = spark.table(table).select(hkCol)
+      val newRows = incoming.join(existing, Seq(hkCol), "left_anti")
+      if (!newRows.isEmpty) {
+        newRows.coalesce(1).writeTo(table).append()
+      }
+    }
+  }
+
+  // ── Links ────────────────────────────────────────────────────────
+
+  private def loadLinkOrder(spark: SparkSession, orders: DataFrame): Unit = {
+    val link = orders
+      .select(
+        sha2(
+          concat_ws("||",
+            col("order_id").cast("string"),
+            col("customer_id").cast("string"),
+            col("product_id").cast("string")
+          ), 256
+        ).alias("hk_link_order"),
+        sha2(col("order_id").cast("string"), 256).alias("hk_order"),
+        sha2(col("customer_id").cast("string"), 256).alias("hk_customer"),
+        sha2(col("product_id").cast("string"), 256).alias("hk_product"),
+        current_timestamp().alias("load_ts"),
+        lit(RecordSource).alias("record_source")
+      )
+      .dropDuplicates("hk_link_order")
+
+    mergeHub(spark, link, s"$Namespace.silver_link_order", "hk_link_order")
+  }
+
+  // ── Satellites ───────────────────────────────────────────────────
+
+  private def loadSatCustomer(spark: SparkSession, df: DataFrame): Unit = {
+    val sat = df
+      .select(
+        sha2(col("customer_id").cast("string"), 256).alias("hk_customer"),
         col("name"),
         col("email"),
         col("country"),
         col("created_at"),
         col("is_active"),
         sha2(
-          concat_ws(
-            "||",
+          concat_ws("||",
             coalesce(col("name"), lit("")),
             coalesce(col("email"), lit("")),
             coalesce(col("country"), lit("")),
             coalesce(col("is_active").cast("string"), lit(""))
-          ),
-          256
-        ).alias("attr_hash")
+          ), 256
+        ).alias("hash_diff"),
+        current_timestamp().alias("load_ts"),
+        lit(RecordSource).alias("record_source")
       )
 
-    val scd2Result =
-      if (!exists) {
-        source
-          .withColumn("effective_from", runTs)
-          .withColumn("effective_to", maxDate)
-          .withColumn("is_current", lit(true))
-      } else {
-        val existing = spark.table(scd2Table)
-        val current = existing.filter(col("is_current") === true)
-        val history = existing.filter(col("is_current") === false)
-
-        val unchangedCurrent = current.alias("c")
-          .join(source.alias("s"), Seq("customer_id"), "inner")
-          .filter(col("c.attr_hash") === col("s.attr_hash"))
-          .select("c.*")
-
-        val changedCurrentExpired = current.alias("c")
-          .join(source.alias("s"), Seq("customer_id"), "inner")
-          .filter(col("c.attr_hash") =!= col("s.attr_hash"))
-          .select(col("c.*"))
-          .withColumn("effective_to", current_timestamp())
-          .withColumn("is_current", lit(false))
-
-        val changedOrNewCurrent = source.alias("s")
-          .join(current.alias("c"), Seq("customer_id"), "left")
-          .filter(col("c.customer_id").isNull || col("c.attr_hash") =!= col("s.attr_hash"))
-          .select(col("s.*"))
-          .withColumn("effective_from", runTs)
-          .withColumn("effective_to", maxDate)
-          .withColumn("is_current", lit(true))
-
-        history
-          .unionByName(unchangedCurrent)
-          .unionByName(changedCurrentExpired)
-          .unionByName(changedOrNewCurrent)
-      }
-
-    scd2Result.coalesce(1)
-      .writeTo(scd2Table)
-      .using("iceberg")
-      .partitionedBy(months(col("effective_from")))
-      .createOrReplace()
+    mergeSatellite(spark, sat, s"$Namespace.silver_sat_customer", "hk_customer")
   }
 
-  private def cleanProducts(spark: SparkSession): Unit = {
-    val bronze = spark.table(s"$Namespace.bronze_products")
-
-    val snapshot = bronze
-      .filter(col("product_id").isNotNull && col("unit_price") > 0)
-      .withColumn("unit_price", col("unit_price").cast(DecimalType(10, 2)))
-      .withColumn("_loaded_at", current_timestamp())
-      .dropDuplicates("product_id")
-
-    // Keep the current snapshot table for fact joins and convenience.
-    snapshot.coalesce(1)
-      .writeTo(s"$Namespace.silver_products")
-      .using("iceberg")
-      .createOrReplace()
-
-    // SCD Type 2 table keeps full product history.
-    val scd2Table = s"$Namespace.silver_products_scd2"
-    val exists = spark.catalog.tableExists(scd2Table)
-    val runTs = current_timestamp()
-    val maxDate = lit("9999-12-31").cast("date")
-
-    val source = snapshot
+  private def loadSatProduct(spark: SparkSession, df: DataFrame): Unit = {
+    val sat = df
       .select(
-        col("product_id"),
+        sha2(col("product_id").cast("string"), 256).alias("hk_product"),
         col("name"),
         col("category"),
         col("unit_price"),
         sha2(
-          concat_ws(
-            "||",
+          concat_ws("||",
             coalesce(col("name"), lit("")),
             coalesce(col("category"), lit("")),
             coalesce(col("unit_price").cast("string"), lit(""))
-          ),
-          256
-        ).alias("attr_hash")
+          ), 256
+        ).alias("hash_diff"),
+        current_timestamp().alias("load_ts"),
+        lit(RecordSource).alias("record_source")
       )
 
-    val scd2Result =
-      if (!exists) {
-        source
-          .withColumn("effective_from", runTs)
-          .withColumn("effective_to", maxDate)
-          .withColumn("is_current", lit(true))
-      } else {
-        val existing = spark.table(scd2Table)
-        val current = existing.filter(col("is_current") === true)
-        val history = existing.filter(col("is_current") === false)
-
-        val unchangedCurrent = current.alias("c")
-          .join(source.alias("s"), Seq("product_id"), "inner")
-          .filter(col("c.attr_hash") === col("s.attr_hash"))
-          .select("c.*")
-
-        val changedCurrentExpired = current.alias("c")
-          .join(source.alias("s"), Seq("product_id"), "inner")
-          .filter(col("c.attr_hash") =!= col("s.attr_hash"))
-          .select(col("c.*"))
-          .withColumn("effective_to", current_timestamp())
-          .withColumn("is_current", lit(false))
-
-        val changedOrNewCurrent = source.alias("s")
-          .join(current.alias("c"), Seq("product_id"), "left")
-          .filter(col("c.product_id").isNull || col("c.attr_hash") =!= col("s.attr_hash"))
-          .select(col("s.*"))
-          .withColumn("effective_from", runTs)
-          .withColumn("effective_to", maxDate)
-          .withColumn("is_current", lit(true))
-
-        history
-          .unionByName(unchangedCurrent)
-          .unionByName(changedCurrentExpired)
-          .unionByName(changedOrNewCurrent)
-      }
-
-    scd2Result.coalesce(1)
-      .writeTo(scd2Table)
-      .using("iceberg")
-      .partitionedBy(months(col("effective_from")))
-      .createOrReplace()
+    mergeSatellite(spark, sat, s"$Namespace.silver_sat_product", "hk_product")
   }
 
-  private def cleanOrders(spark: SparkSession): Unit = {
-    val bronzeOrders = spark.table(s"$Namespace.bronze_orders")
-    val currentCustomers = spark.table(s"$Namespace.silver_customers_scd2")
-      .filter(col("is_current") === true)
-      .select("customer_id")
-    val currentProducts = spark.table(s"$Namespace.silver_products_scd2")
-      .filter(col("is_current") === true)
-      .select("product_id")
+  private def loadSatOrder(spark: SparkSession, df: DataFrame): Unit = {
+    val sat = df
+      .select(
+        sha2(col("order_id").cast("string"), 256).alias("hk_order"),
+        col("order_date"),
+        col("quantity"),
+        col("total_price"),
+        col("status"),
+        sha2(
+          concat_ws("||",
+            coalesce(col("order_date").cast("string"), lit("")),
+            coalesce(col("quantity").cast("string"), lit("")),
+            coalesce(col("total_price").cast("string"), lit("")),
+            coalesce(col("status"), lit(""))
+          ), 256
+        ).alias("hash_diff"),
+        current_timestamp().alias("load_ts"),
+        lit(RecordSource).alias("record_source")
+      )
 
-    val windowSpec = Window.partitionBy("order_id").orderBy(col("order_date").desc)
+    mergeSatellite(spark, sat, s"$Namespace.silver_sat_order", "hk_order")
+  }
 
-    val deduped = bronzeOrders
-      .filter(col("order_id").isNotNull && col("status") =!= "cancelled")
-      .withColumn("_row_num", row_number().over(windowSpec))
-      .filter(col("_row_num") === 1)
-      .drop("_row_num")
+  /**
+   * Insert-only merge for satellites: only insert rows whose hash_diff
+   * differs from the latest existing row for that hash key.
+   */
+  private def mergeSatellite(spark: SparkSession, incoming: DataFrame, table: String, hkCol: String): Unit = {
+    if (!spark.catalog.tableExists(table)) {
+      incoming.coalesce(1)
+        .writeTo(table)
+        .using("iceberg")
+        .createOrReplace()
+    } else {
+      val windowLatest = Window.partitionBy(hkCol).orderBy(col("load_ts").desc)
 
-    val validOrders = deduped
-      .join(currentCustomers, Seq("customer_id"), "inner")
-      .join(currentProducts, Seq("product_id"), "inner")
+      val latestExisting = spark.table(table)
+        .withColumn("_rn", row_number().over(windowLatest))
+        .filter(col("_rn") === 1)
+        .drop("_rn")
+        .select(col(hkCol), col("hash_diff").alias("existing_hash_diff"))
 
-    val silver = validOrders
-      .withColumn("total_price", col("total_price").cast(DecimalType(10, 2)))
-      .withColumn("_loaded_at", current_timestamp())
+      val changed = incoming.alias("s")
+        .join(latestExisting.alias("e"), Seq(hkCol), "left")
+        .filter(col("existing_hash_diff").isNull || col("s.hash_diff") =!= col("existing_hash_diff"))
+        .select("s.*")
 
-    silver.coalesce(1)
-      .writeTo(s"$Namespace.silver_orders")
-      .using("iceberg")
-      .partitionedBy(days(col("order_date")))
-      .createOrReplace()
+      if (!changed.isEmpty) {
+        changed.coalesce(1).writeTo(table).append()
+      }
+    }
   }
 }
